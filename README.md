@@ -1,0 +1,1 @@
+# akilli-gezgin-asistani
