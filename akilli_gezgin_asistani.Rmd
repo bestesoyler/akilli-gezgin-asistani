@@ -1,0 +1,392 @@
+---
+title: "Akıllı Gezgin Asistanı: Makine Öğrenmesi ile Uçak Bileti Fiyatlarının Tahmini"
+subtitle: "R ile Veri Bilimi (VBA 3211) – Dönem Projesi"
+author: "Beste Söyler – 2544001020"
+date: "`r format(Sys.Date(), '%d.%m.%Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+    df_print: kable
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 8, fig.height = 4.5, fig.align = "center")
+
+# Gerekli paketler (ilk seferde kurulmamışsa kurar)
+paketler <- c("tidyverse", "ranger", "car", "lmtest", "knitr", "scales")
+eksik <- paketler[!paketler %in% rownames(installed.packages())]
+if (length(eksik) > 0) install.packages(eksik)
+
+library(tidyverse)
+library(ranger)
+library(car)
+library(lmtest)
+library(knitr)
+library(scales)
+
+set.seed(2026)
+```
+
+# Araştırma Sorunu ve Hipotezler
+
+**Araştırma sorusu:** Uçuşa kalan gün sayısı, uçuş süresi ve havayolu firmasına göre bilet fiyatı
+R ve regresyon yöntemleriyle ne ölçüde doğru tahmin edilebilir?
+
+**Ana hipotez (H1):** Uçuşa kalan gün sayısı azaldıkça bilet fiyatı artar.
+
+- H0: Uçuşa kalan gün sayısı ile bilet fiyatı arasında negatif yönlü bir ilişki yoktur.
+- H1: Uçuşa kalan gün sayısı ile bilet fiyatı arasında negatif yönlü bir ilişki vardır.
+
+**Yan hipotezler:**
+
+- H2: Uçuş süresi uzadıkça bilet fiyatı artar.
+- H3: Bilet fiyatları havayolu firmasına göre anlamlı biçimde farklılaşır.
+
+# Veri Seti
+
+Kaggle **Flight Price Prediction** veri seti (`Clean_Dataset.csv`) kullanılmıştır.
+Veri, Hindistan'daki 6 büyük şehir arasındaki iç hat uçuşlarının bilet fiyatlarını içerir.
+
+| Değişken | Açıklama |
+|---|---|
+| `airline` | Havayolu firması |
+| `flight` | Uçuş kodu |
+| `source_city`, `destination_city` | Kalkış ve varış şehri |
+| `departure_time`, `arrival_time` | Kalkış / varış zaman dilimi |
+| `stops` | Aktarma sayısı (zero, one, two_or_more) |
+| `class` | Economy / Business |
+| `duration` | Uçuş süresi (saat) |
+| `days_left` | Uçuşa kalan gün sayısı |
+| `price` | Bilet fiyatı (Hindistan Rupisi, INR) – **hedef değişken** |
+
+```{r veri-oku}
+# Clean_Dataset.csv dosyası data/ klasöründe olmalı (bkz. README)
+ucus <- read_csv("data/Clean_Dataset.csv")
+
+# İlk sütun yalnızca satır numarası; kaldırıyoruz
+ucus <- ucus %>% select(-any_of(c("...1", "X1", "Unnamed: 0")))
+
+glimpse(ucus)
+```
+
+## Veri Hazırlama
+
+```{r veri-hazirla}
+ucus <- ucus %>%
+  mutate(
+    stops          = factor(stops, levels = c("zero", "one", "two_or_more")),
+    departure_time = factor(departure_time),
+    arrival_time   = factor(arrival_time),
+    airline        = factor(airline),
+    source_city    = factor(source_city),
+    destination_city = factor(destination_city),
+    class          = factor(class, levels = c("Economy", "Business")),
+    log_price      = log(price)
+  ) %>%
+  select(-flight)   # uçuş kodu çok fazla kategori içerir, modele alınmaz
+
+# Eksik değer kontrolü
+colSums(is.na(ucus)) %>% kable(col.names = "Eksik gözlem sayısı")
+
+# Tekrarlanan satır kontrolü
+cat("Tekrarlanan satır sayısı:", sum(duplicated(ucus)), "\n")
+cat("Toplam gözlem:", nrow(ucus), "\n")
+```
+
+# Keşifsel Veri Analizi
+
+## Tanımlayıcı İstatistikler
+
+```{r tanimlayici}
+ucus %>%
+  summarise(
+    across(c(price, duration, days_left),
+           list(Ortalama = mean, Medyan = median, SS = sd, Min = min, Maks = max),
+           .names = "{.col}__{.fn}")
+  ) %>%
+  pivot_longer(everything(), names_to = c("Değişken", "İstatistik"), names_sep = "__") %>%
+  pivot_wider(names_from = "İstatistik", values_from = value) %>%
+  kable(digits = 2)
+```
+
+```{r sinifa-gore}
+ucus %>%
+  group_by(class) %>%
+  summarise(n = n(), Ortalama = mean(price), Medyan = median(price),
+            SS = sd(price), Min = min(price), Maks = max(price)) %>%
+  kable(digits = 0, caption = "Bilet sınıfına göre fiyat")
+```
+
+Economy ve Business fiyatları çok farklı olduğu için analizlerin bir kısmı sınıfa göre ayrı yapılmıştır.
+
+## Histogramlar
+
+```{r histogram}
+ggplot(ucus, aes(price, fill = class)) +
+  geom_histogram(bins = 60, alpha = 0.8, position = "identity") +
+  scale_x_continuous(labels = comma) +
+  labs(title = "Bilet fiyatlarının dağılımı", x = "Fiyat (INR)", y = "Frekans", fill = "Sınıf") +
+  theme_minimal()
+
+ggplot(ucus, aes(log_price, fill = class)) +
+  geom_histogram(bins = 60, alpha = 0.8, position = "identity") +
+  labs(title = "Log(fiyat) dağılımı", x = "log(Fiyat)", y = "Frekans", fill = "Sınıf") +
+  theme_minimal()
+```
+
+Fiyat dağılımı sağa çarpık ve iki tepelidir (Economy / Business). Log dönüşümü dağılımı daha simetrik hale getirir;
+bu nedenle doğrusal regresyonda hedef değişken olarak `log(price)` kullanılmıştır.
+
+## Kutu Grafikleri (Boxplot)
+
+```{r boxplot-havayolu}
+ucus %>%
+  filter(class == "Economy") %>%
+  ggplot(aes(reorder(airline, price, median), price)) +
+  geom_boxplot(fill = "steelblue", alpha = 0.6, outlier.alpha = 0.2) +
+  coord_flip() +
+  labs(title = "Havayoluna göre fiyat (Economy)", x = NULL, y = "Fiyat (INR)") +
+  theme_minimal()
+```
+
+```{r boxplot-aktarma}
+ggplot(ucus, aes(stops, price, fill = class)) +
+  geom_boxplot(alpha = 0.6, outlier.alpha = 0.2) +
+  scale_y_continuous(labels = comma) +
+  labs(title = "Aktarma sayısına göre fiyat", x = "Aktarma", y = "Fiyat (INR)", fill = "Sınıf") +
+  theme_minimal()
+```
+
+## Hipotez 1: Uçuşa Kalan Gün ve Fiyat
+
+```{r gun-fiyat}
+gun_ozet <- ucus %>%
+  group_by(class, days_left) %>%
+  summarise(ort_fiyat = mean(price), medyan_fiyat = median(price), .groups = "drop")
+
+ggplot(gun_ozet, aes(days_left, ort_fiyat, colour = class)) +
+  geom_line(linewidth = 1) +
+  facet_wrap(~class, scales = "free_y") +
+  scale_y_continuous(labels = comma) +
+  labs(title = "Uçuşa kalan gün sayısına göre ortalama fiyat",
+       x = "Uçuşa kalan gün", y = "Ortalama fiyat (INR)") +
+  theme_minimal() + theme(legend.position = "none")
+```
+
+```{r hipotez-testi}
+# Spearman korelasyonu: tek yönlü test (H1: negatif ilişki)
+h1_testleri <- ucus %>%
+  group_by(class) %>%
+  summarise(
+    spearman_rho = cor(days_left, price, method = "spearman"),
+    p_degeri     = cor.test(days_left, price, method = "spearman",
+                            alternative = "less", exact = FALSE)$p.value
+  )
+kable(h1_testleri, digits = 4, caption = "H1: days_left ile fiyat arasındaki Spearman korelasyonu")
+```
+
+## Hipotez 2 ve 3: Uçuş Süresi ve Havayolu
+
+```{r h2-h3}
+# H2: uçuş süresi – fiyat
+ucus %>%
+  group_by(class) %>%
+  summarise(spearman_rho = cor(duration, price, method = "spearman"),
+            p_degeri = cor.test(duration, price, method = "spearman",
+                                alternative = "greater", exact = FALSE)$p.value) %>%
+  kable(digits = 4, caption = "H2: duration ile fiyat")
+
+# H3: havayoluna göre fiyat farkı (Economy, parametrik olmayan Kruskal-Wallis)
+kruskal.test(price ~ airline, data = filter(ucus, class == "Economy"))
+```
+
+> Not: Gözlem sayısı çok büyük (~300 bin) olduğu için çok küçük etkiler bile istatistiksel olarak anlamlı çıkar.
+> Bu yüzden p-değerlerinin yanında etki büyüklüğüne (korelasyon katsayısı, ortalama farkları) de bakılmalıdır.
+
+# Aykırı Gözlemler
+
+Aykırı değerler IQR yöntemiyle, Economy ve Business sınıfları **ayrı ayrı** belirlenmiştir
+(iki sınıf birlikte incelenirse Business biletlerinin tamamı aykırı görünür).
+
+```{r aykiri}
+ucus <- ucus %>%
+  group_by(class) %>%
+  mutate(
+    Q1 = quantile(price, 0.25), Q3 = quantile(price, 0.75), IQR_ = Q3 - Q1,
+    aykiri = price < Q1 - 1.5 * IQR_ | price > Q3 + 1.5 * IQR_
+  ) %>%
+  ungroup() %>%
+  select(-Q1, -Q3, -IQR_)
+
+ucus %>%
+  group_by(class) %>%
+  summarise(gozlem = n(), aykiri_sayisi = sum(aykiri),
+            aykiri_orani = percent(mean(aykiri), accuracy = 0.01)) %>%
+  kable(caption = "Sınıfa göre aykırı gözlem sayısı (IQR yöntemi)")
+```
+
+```{r aykiri-karsilastirma}
+bind_rows(
+  ucus %>% mutate(Veri = "Tüm veri"),
+  ucus %>% filter(!aykiri) %>% mutate(Veri = "Aykırılar çıkarılmış")
+) %>%
+  group_by(Veri, class) %>%
+  summarise(n = n(), Ortalama = mean(price), Medyan = median(price), SS = sd(price),
+            .groups = "drop") %>%
+  kable(digits = 0, caption = "Aykırı gözlemlerin tanımlayıcı istatistiklere etkisi")
+```
+
+Aykırı gözlemler veri giriş hatası değil, gerçek (çok pahalı) biletler olabilir. Bu nedenle ana modelde
+**tutulmuş**, karşılaştırma için aykırılar çıkarılarak ikinci bir model de kurulmuştur (Bölüm 6).
+
+# Yöntem
+
+İki model karşılaştırılmıştır:
+
+1. **Çoklu doğrusal regresyon** – hedef: `log(price)`. Yorumlanabilir; katsayılar hipotez testinde kullanılır.
+2. **Rastgele orman (Random Forest, `ranger`)** – doğrusal olmayan ilişkileri ve etkileşimleri yakalayabilir.
+
+Veri **%80 eğitim / %20 test** olarak rastgele bölünmüştür.
+
+```{r bolme}
+n <- nrow(ucus)
+egitim_idx <- sample(seq_len(n), size = floor(0.8 * n))
+egitim <- ucus[egitim_idx, ]
+test   <- ucus[-egitim_idx, ]
+
+cat("Eğitim:", nrow(egitim), "gözlem | Test:", nrow(test), "gözlem\n")
+```
+
+## Model 1: Çoklu Doğrusal Regresyon
+
+```{r lm-model}
+lm_model <- lm(log_price ~ days_left + duration + airline + class + stops +
+                 source_city + destination_city + departure_time + arrival_time,
+               data = egitim)
+summary(lm_model)
+```
+
+```{r lm-katsayi}
+# days_left ve duration katsayılarının yüzde etkisi
+katsayilar <- coef(lm_model)[c("days_left", "duration")]
+tibble(
+  Değişken = names(katsayilar),
+  Katsayı = katsayilar,
+  `Yüzde etki (1 birim artış)` = percent((exp(katsayilar) - 1), accuracy = 0.01)
+) %>% kable(digits = 4)
+```
+
+### Regresyon Varsayımları
+
+```{r lm-varsayim, fig.height=7}
+par(mfrow = c(2, 2))
+plot(lm_model, which = 1:4)
+par(mfrow = c(1, 1))
+```
+
+```{r lm-varsayim-testleri}
+# Çoklu doğrusal bağlantı (VIF)
+vif(lm_model) %>% kable(digits = 2, caption = "Genelleştirilmiş VIF değerleri")
+
+# Değişen varyans: Breusch-Pagan testi
+bptest(lm_model)
+
+# Normallik: büyük örneklemde Shapiro-Wilk kullanılamaz (n <= 5000);
+# 5000 kalıntıdan rastgele örnekle test edilir, asıl değerlendirme QQ grafiğine göre yapılır
+shapiro.test(sample(residuals(lm_model), 5000))
+```
+
+**Yorum rehberi:**
+
+- *Doğrusallık:* Residuals vs Fitted grafiğinde belirgin bir eğri olmamalı.
+- *Normallik:* QQ grafiğinde noktalar çizgiye yakın olmalı; büyük örneklemde küçük sapmalar sorun değildir.
+- *Sabit varyans:* Breusch-Pagan p < 0.05 ise değişen varyans vardır → katsayı standart hataları için
+  dayanıklı (robust) standart hatalar kullanılabilir.
+- *Çoklu doğrusal bağlantı:* GVIF^(1/(2·Df)) değerleri 2.2'nin (≈ VIF 5) altında olmalı.
+
+## Model 2: Rastgele Orman
+
+```{r rf-model}
+rf_model <- ranger(
+  price ~ days_left + duration + airline + class + stops +
+    source_city + destination_city + departure_time + arrival_time,
+  data = egitim, num.trees = 200, importance = "impurity", seed = 2026
+)
+rf_model
+```
+
+```{r rf-onem}
+tibble(Değişken = names(rf_model$variable.importance),
+       Önem = rf_model$variable.importance) %>%
+  ggplot(aes(reorder(Değişken, Önem), Önem)) +
+  geom_col(fill = "darkorange") +
+  coord_flip() +
+  labs(title = "Rastgele ormanda değişken önemi", x = NULL, y = "Önem (impurity)") +
+  theme_minimal()
+```
+
+# Değerlendirme Metrikleri
+
+Test verisinde RMSE, MAE, MAPE ve R² hesaplanmıştır. Doğrusal modelin log ölçeğindeki tahminleri
+`exp()` ile fiyata geri çevrilmiştir.
+
+```{r metrikler}
+metrik_hesapla <- function(gercek, tahmin, model_adi) {
+  tibble(
+    Model = model_adi,
+    RMSE  = sqrt(mean((gercek - tahmin)^2)),
+    MAE   = mean(abs(gercek - tahmin)),
+    MAPE  = mean(abs((gercek - tahmin) / gercek)) * 100,
+    R2    = 1 - sum((gercek - tahmin)^2) / sum((gercek - mean(gercek))^2)
+  )
+}
+
+lm_tahmin <- exp(predict(lm_model, newdata = test))
+rf_tahmin <- predict(rf_model, data = test)$predictions
+
+# Karşılaştırma: aykırı gözlemler çıkarılarak eğitilen doğrusal model
+lm_aykirisiz <- update(lm_model, data = filter(egitim, !aykiri))
+lm_aykirisiz_tahmin <- exp(predict(lm_aykirisiz, newdata = test))
+
+sonuclar <- bind_rows(
+  metrik_hesapla(test$price, lm_tahmin, "Doğrusal regresyon (log fiyat)"),
+  metrik_hesapla(test$price, lm_aykirisiz_tahmin, "Doğrusal regresyon – aykırılar çıkarılmış"),
+  metrik_hesapla(test$price, rf_tahmin, "Rastgele orman")
+)
+kable(sonuclar, digits = c(0, 0, 0, 2, 4), caption = "Test verisinde model performansı")
+```
+
+```{r tahmin-grafik}
+tibble(Gerçek = test$price, `Doğrusal regresyon` = lm_tahmin, `Rastgele orman` = rf_tahmin) %>%
+  slice_sample(n = 5000) %>%
+  pivot_longer(-Gerçek, names_to = "Model", values_to = "Tahmin") %>%
+  ggplot(aes(Gerçek, Tahmin)) +
+  geom_point(alpha = 0.15, size = 0.8) +
+  geom_abline(colour = "red") +
+  facet_wrap(~Model) +
+  scale_x_continuous(labels = comma) + scale_y_continuous(labels = comma) +
+  labs(title = "Gerçek ve tahmin edilen fiyatlar (test verisinden 5000 örnek)",
+       x = "Gerçek fiyat (INR)", y = "Tahmin (INR)") +
+  theme_minimal()
+```
+
+# Sonuç ve İyileştirme Önerileri
+
+*(Analiz çalıştırıldıktan sonra çıkan sayılarla doldurulacak.)*
+
+- **H1:** Spearman korelasyonu ve regresyondaki `days_left` katsayısının işareti ve büyüklüğüne göre
+  hipotezin desteklenip desteklenmediği yazılacak. Grafikte son günlerde fiyatın sert yükselip
+  yükselmediğine dikkat edilecek.
+- **H2 / H3:** `duration` katsayısı ve havayolu karşılaştırmasının sonucu yazılacak.
+- **Model karşılaştırması:** Hangi modelin RMSE / MAPE / R² açısından daha iyi olduğu ve nedeni.
+
+**İyileştirme önerileri:**
+
+- `days_left` ile fiyat ilişkisi doğrusal olmayabilir; spline veya gün aralıkları (ör. 1–3, 4–14, 15+) denenebilir.
+- Economy ve Business için ayrı modeller kurulabilir.
+- Rastgele orman için çapraz doğrulama ile hiperparametre ayarı (`mtry`, `min.node.size`) yapılabilir.
+- XGBoost gibi gradyan artırma yöntemleri denenebilir.
+- Veri yalnızca belirli bir dönemi kapsadığı için mevsimsellik / tatil etkisi modele katılamamıştır.
