@@ -249,13 +249,13 @@ Aykırı gözlemler veri giriş hatası değil, gerçek (çok pahalı) biletler 
 1. **Çoklu doğrusal regresyon** – hedef: `log(price)`. Yorumlanabilir; katsayılar hipotez testinde kullanılır.
 2. **Rastgele orman (Random Forest, `ranger`)** – doğrusal olmayan ilişkileri ve etkileşimleri yakalayabilir.
 
-Veri **%80 eğitim / %20 test** olarak rastgele bölünmüştür.
+Veri **%80 eğitim / %20 test** olarak rastgele bölünmüştür. Bellek sınırı (1 GB) nedeniyle modelleme, tüm veriden alınan **60.000 gözlemlik rastgele bir örneklem** ile yapılmıştır; keşifsel analiz tüm veriyle yapılmıştır.
 
 ```{r bolme}
-n <- nrow(ucus)
+model_verisi <- ucus %>% slice_sample(n = 60000); n <- nrow(model_verisi)
 egitim_idx <- sample(seq_len(n), size = floor(0.8 * n))
-egitim <- ucus[egitim_idx, ]
-test   <- ucus[-egitim_idx, ]
+egitim <- model_verisi[egitim_idx, ]
+test   <- model_verisi[-egitim_idx, ]
 
 cat("Eğitim:", nrow(egitim), "gözlem | Test:", nrow(test), "gözlem\n")
 ```
@@ -265,7 +265,7 @@ cat("Eğitim:", nrow(egitim), "gözlem | Test:", nrow(test), "gözlem\n")
 ```{r lm-model}
 lm_model <- lm(log_price ~ days_left + duration + airline + class + stops +
                  source_city + destination_city + departure_time + arrival_time,
-               data = egitim)
+               data = egitim, model = FALSE)
 summary(lm_model)
 ```
 
@@ -313,7 +313,7 @@ shapiro.test(sample(residuals(lm_model), 5000))
 rf_model <- ranger(
   price ~ days_left + duration + airline + class + stops +
     source_city + destination_city + departure_time + arrival_time,
-  data = egitim, num.trees = 200, importance = "impurity", seed = 2026
+  data = egitim, num.trees = 150, min.node.size = 10, num.threads = 1, importance = "impurity", seed = 2026
 )
 rf_model
 ```
@@ -375,13 +375,30 @@ tibble(Gerçek = test$price, `Doğrusal regresyon` = lm_tahmin, `Rastgele orman`
 
 # Sonuç ve İyileştirme Önerileri
 
-*(Analiz çalıştırıldıktan sonra çıkan sayılarla doldurulacak.)*
+## Hipotezlerin Değerlendirilmesi
 
-- **H1:** Spearman korelasyonu ve regresyondaki `days_left` katsayısının işareti ve büyüklüğüne göre
-  hipotezin desteklenip desteklenmediği yazılacak. Grafikte son günlerde fiyatın sert yükselip
-  yükselmediğine dikkat edilecek.
-- **H2 / H3:** `duration` katsayısı ve havayolu karşılaştırmasının sonucu yazılacak.
-- **Model karşılaştırması:** Hangi modelin RMSE / MAPE / R² açısından daha iyi olduğu ve nedeni.
+- **H1 desteklenmiştir.** Economy biletlerinde uçuşa kalan gün sayısı ile fiyat arasında orta düzeyde negatif bir ilişki vardır (Spearman ρ = −0,53; p < 0,001). Business biletlerinde ilişki de negatif ama çok zayıftır (ρ = −0,08). Doğrusal regresyonda, diğer değişkenler sabitken uçuşa kalan her ek gün fiyatı ortalama **%1,45** düşürmektedir. Economy biletlerinin ortalama fiyatı uçuştan 1 gün önce yaklaşık 14.600 INR iken 20 gün kala yaklaşık 5.300 INR'ye inmektedir; 20 günden önce alınan biletlerde fiyat büyük ölçüde sabittir. Yani fiyat artışı doğrusal değil, özellikle son iki-üç haftada belirgindir.
+- **H2 desteklenmiştir.** Uçuş süresi ile fiyat arasında pozitif bir ilişki vardır (Economy için ρ = 0,36). Regresyonda süre bir saat uzadığında fiyat ortalama %0,33 artmaktadır; etki anlamlı ama küçüktür.
+- **H3 desteklenmiştir.** Economy fiyatları havayoluna göre anlamlı biçimde farklılaşmaktadır (Kruskal-Wallis p < 0,001). Medyan fiyat AirAsia'da 3.276 INR ile en düşük, Vistara'da 6.461 INR ile en yüksektir.
+
+## Aykırı Gözlemler ve Varsayımlar
+
+- IQR yöntemiyle Economy'de 13.749 (%6,7), Business'ta 3.650 (%3,9) aykırı gözlem bulunmuştur. Bunlar çıkarıldığında doğrusal modelin test performansı biraz iyileşmiştir (R² 0,883 → 0,902).
+- Çoklu doğrusal bağlantı sorunu yoktur (en yüksek GVIF^(1/(2·Df)) = 1,37).
+- Breusch-Pagan testi değişen varyans olduğunu göstermektedir (p < 0,001); katsayıların standart hataları temkinli yorumlanmalıdır.
+- Shapiro-Wilk testi kalıntıların tam normal dağılmadığını göstermektedir (p < 0,001). Ancak kalıntıların medyanı sıfıra yakın ve dağılım yaklaşık simetriktir; büyük örneklemde bu sapma tahminleri ciddi biçimde etkilemez.
+
+## Model Karşılaştırması
+
+| Model | RMSE | MAE | MAPE | R² |
+|---|---|---|---|---|
+| Doğrusal regresyon (log fiyat) | 7.776 | 4.536 | %26,2 | 0,883 |
+| Doğrusal regresyon – aykırılar çıkarılmış | 7.125 | 4.250 | %25,3 | 0,902 |
+| Rastgele orman | **3.627** | **1.955** | **%13,5** | **0,975** |
+
+Rastgele orman tüm metriklerde en iyi modeldir ve doğrusal regresyonun hatasını yaklaşık yarıya indirmiştir. Bunun nedeni, fiyat ile uçuşa kalan gün arasındaki doğrusal olmayan ilişkiyi ve değişkenler arasındaki etkileşimleri yakalayabilmesidir. Rastgele ormanda en önemli değişken açık ara bilet sınıfıdır (%81); onu havayolu (%9), uçuş süresi (%4), aktarma sayısı (%2) ve uçuşa kalan gün (%2) izlemektedir.
+
+**Araştırma sorusunun cevabı:** Uçak bileti fiyatı, uçuşa kalan gün, uçuş süresi, havayolu ve bilet sınıfı gibi değişkenlerle yüksek doğrulukla tahmin edilebilmektedir. En iyi model (rastgele orman) fiyattaki değişimin %97,5’ini açıklamakta, tahminler gerçek fiyattan ortalama %13,5 sapmaktadır. Yolcular için pratik sonuç: bileti uçuştan en az 20 gün önce almak belirgin bir tasarruf sağlar.
 
 **İyileştirme önerileri:**
 
